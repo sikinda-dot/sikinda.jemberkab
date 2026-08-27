@@ -1,0 +1,9 @@
+{
+  "name": "sikinda",
+  "version": "1.0.0",
+  "private": true,
+  "description": "SIKiNDa — Sistem Informasi Kinerja Dinas Kesehatan, Pengendalian Penduduk dan Keluarga Berencana",
+  "scripts": {
+    "build": "node scripts/generate-config.js"
+  }
+}
