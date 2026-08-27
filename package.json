@@ -4,6 +4,6 @@
   "private": true,
   "description": "SIKiNDa — Sistem Informasi Kinerja Dinas Kesehatan, Pengendalian Penduduk dan Keluarga Berencana",
   "scripts": {
-    "build": "node scripts/generate-config.js"
+    "build": "node generate-config.js"
   }
 }
