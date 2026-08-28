@@ -2696,7 +2696,17 @@
     // berjalan seperti biasa 100% lokal lewat localStorage (perilaku sebelumnya
     // dipertahankan penuh). Lihat skema di schema_supabase.sql.
     let SUPA = null;          // instance client Supabase, atau null jika tidak konek
-    let SUPA_READY = false;   // true jika client dibuat & tes koneksi terakhir sukses
+    let SUPA_READY = false;   // true jika Supabase TERKONFIGURASI (client berhasil dibuat) —
+                               // dipakai untuk memutuskan mode auth (login pakai email+Supabase
+                               // vs username+lokal) & apakah percobaan pemulihan sesi memakai
+                               // Supabase. SENGAJA TIDAK bergantung pada hasil query probe tabel
+                               // 'bidang' (lihat SUPA_DATA_OK) — supaya kegagalan SATU query
+                               // (mis. jaringan lambat/timeout sesaat, atau tabel belum dibuat)
+                               // tidak memaksa pengguna yang sesinya sebetulnya masih valid
+                               // ter-logout paksa setiap kali menekan refresh/F5.
+    let SUPA_DATA_OK = false; // true jika query probe terakhir ke tabel 'bidang' sukses — dipakai
+                               // murni untuk keperluan sinkronisasi DATA & pesan diagnostik,
+                               // bukan untuk auth/sesi.
     let SUPA_DIAGNOSTIC = null; // alasan gagal connect terakhir (ditampilkan ke pengguna & console)
 
     function loadSupaConfig() {
@@ -2718,6 +2728,9 @@
       if (!cfg || !cfg.url || !cfg.anonKey || typeof window.supabase === 'undefined') { SUPA = null; SUPA_READY = false; return null; }
       try {
         SUPA = window.supabase.createClient(cfg.url, cfg.anonKey, { auth: { persistSession: true, autoRefreshToken: true } });
+        // Konfigurasi valid & client berhasil dibuat → langsung anggap "siap" untuk auth,
+        // TERLEPAS dari apakah query data (testSupaConnection) nanti sukses atau tidak.
+        SUPA_READY = true;
         return SUPA;
       } catch (e) { SUPA = null; SUPA_READY = false; return null; }
     }
@@ -2725,12 +2738,12 @@
       if (!SUPA) return { ok: false, message: 'Client belum dikonfigurasi.' };
       try {
         const { error } = await SUPA.from('bidang').select('id', { count: 'exact', head: true });
-        if (error) { SUPA_READY = false; SUPA_DIAGNOSTIC = error.message; logSupaFailureHint(error.message); return { ok: false, message: error.message }; }
-        SUPA_READY = true;
+        if (error) { SUPA_DATA_OK = false; SUPA_DIAGNOSTIC = error.message; logSupaFailureHint(error.message); return { ok: false, message: error.message }; }
+        SUPA_DATA_OK = true;
         SUPA_DIAGNOSTIC = null;
         return { ok: true, message: 'Koneksi ke Supabase berhasil.' };
       } catch (e) {
-        SUPA_READY = false;
+        SUPA_DATA_OK = false;
         SUPA_DIAGNOSTIC = e.message || 'Gagal terhubung ke Supabase.';
         logSupaFailureHint(SUPA_DIAGNOSTIC);
         return { ok: false, message: SUPA_DIAGNOSTIC };
@@ -2738,11 +2751,12 @@
     }
 
     function logSupaFailureHint(message) {
-      console.warn('[SIKiNDa] Gagal terhubung ke Supabase — aplikasi memakai mode lokal (localStorage) sebagai fallback.\n' +
+      console.warn('[SIKiNDa] Query data awal ke Supabase gagal — memakai data cache lokal (localStorage) sementara.\n' +
         'Pesan asli: ' + message + '\n' +
         'Kemungkinan penyebab: (1) URL/anon key di SUPABASE_FALLBACK_CONFIG / config.js tidak sesuai project Supabase Anda, ' +
-        '(2) schema_supabase_versi_online.sql belum dijalankan di project tsb (tabel "bidang" dkk belum ada), atau ' +
-        '(3) kebijakan RLS memblokir akses. Jalankan ulang schema_supabase_versi_online.sql di SQL Editor project Supabase Anda, lalu refresh halaman ini.');
+        '(2) schema_supabase.sql belum dijalankan di project tsb (tabel "bidang" dkk belum ada), atau ' +
+        '(3) kebijakan RLS memblokir akses. Jalankan ulang schema_supabase.sql di SQL Editor project Supabase Anda, lalu refresh halaman ini. ' +
+        'Catatan: ini TIDAK memengaruhi status login Anda — sesi & auth tetap memakai Supabase selama konfigurasi URL/anon key benar.');
     }
 
     // ---- Konversi nama field camelCase (JS) <-> snake_case (kolom Postgres) ----
@@ -3301,28 +3315,38 @@
       // termasuk daftar pengguna (tabel 'profiles') — supaya menu Manajemen User,
       // login, dan seluruh modul konsisten & bisa diakses dari perangkat berbeda
       // secara online. Mode lokal (localStorage) tetap dipertahankan penuh sebagai
-      // fallback otomatis saat Supabase tidak dikonfigurasi/tidak bisa diakses.
+      // fallback otomatis saat Supabase tidak dikonfigurasi sama sekali.
       initSupaClient();
       if (SUPA) {
-        const test = await testSupaConnection();
-        if (test.ok) {
-          const cloud = await pullAllFromSupabase();
-          Object.assign(DB, cloud);
-          DB.users.forEach(usr => { if (usr.nip === undefined) usr.nip = ''; });
-          await Promise.all([
-            storageSet(KEYS.users, DB.users),
-            storageSet(KEYS.bidang, DB.bidang), storageSet(KEYS.target, DB.target),
-            storageSet(KEYS.renstra, DB.renstra), storageSet(KEYS.renja, DB.renja),
-            storageSet(KEYS.subkegiatan, DB.subkegiatan),
-            storageSet(KEYS.triwulan, DB.triwulan), storageSet(KEYS.instansi, DB.instansi),
-            storageSet(KEYS.tema, DB.tema), storageSet(KEYS.dokumen, DB.dokumen),
-            storageSet(KEYS.aksesRole, DB.aksesRole),
-          ]);
+        // Bungkus dengan try/catch: kegagalan tarik data awal (mis. tabel belum ada,
+        // jaringan lambat) TIDAK BOLEH menggagalkan seluruh loadAll()/init() — cukup
+        // pakai cache lokal & beri tahu lewat toast di init(), jangan sampai membuat
+        // pengguna yang sesinya valid balik ke layar login saat refresh.
+        try {
+          const test = await testSupaConnection();
+          if (test.ok) {
+            const cloud = await pullAllFromSupabase();
+            Object.assign(DB, cloud);
+            DB.users.forEach(usr => { if (usr.nip === undefined) usr.nip = ''; });
+            await Promise.all([
+              storageSet(KEYS.users, DB.users),
+              storageSet(KEYS.bidang, DB.bidang), storageSet(KEYS.target, DB.target),
+              storageSet(KEYS.renstra, DB.renstra), storageSet(KEYS.renja, DB.renja),
+              storageSet(KEYS.subkegiatan, DB.subkegiatan),
+              storageSet(KEYS.triwulan, DB.triwulan), storageSet(KEYS.instansi, DB.instansi),
+              storageSet(KEYS.tema, DB.tema), storageSet(KEYS.dokumen, DB.dokumen),
+              storageSet(KEYS.aksesRole, DB.aksesRole),
+            ]);
+          }
+        } catch (e) {
+          console.warn('[SIKiNDa] Gagal menarik data awal dari Supabase — memakai cache lokal untuk sesi ini.', e);
         }
       }
-      if (!SUPA_READY) {
-        // Mode lokal saja: pastikan akun admin default tersedia. Tidak relevan di
-        // mode Supabase karena akun sepenuhnya dikelola lewat Supabase Auth + profiles.
+      if (!SUPA) {
+        // Supabase sama sekali tidak dikonfigurasi: pastikan akun admin default tersedia
+        // untuk mode lokal. TIDAK relevan lagi saat Supabase terkonfigurasi (SUPA ada) —
+        // begitu terkonfigurasi, auth SELALU lewat Supabase (login pakai email), termasuk
+        // saat query data sempat gagal — supaya tidak ada dua sistem akun yang membingungkan.
         await ensureAdminAccount();
       }
     }
@@ -6512,11 +6536,48 @@
     });
     async function tryRestoreSession() {
       if (SUPA_READY) {
-        const { data } = await SUPA.auth.getSession();
-        const user = data && data.session && data.session.user;
+        // Ambil sesi Supabase yang tersimpan (supabase-js membaca dari localStorage,
+        // umumnya tidak perlu round-trip jaringan untuk langkah ini).
+        let sessionData;
+        try { sessionData = await SUPA.auth.getSession(); } catch (e) { sessionData = null; }
+        const user = sessionData && sessionData.data && sessionData.data.session && sessionData.data.session.user;
         if (!user) return false;
-        const profile = await fetchProfile(user.id);
-        if (!profile || profile.status !== 'Aktif') { await SUPA.auth.signOut(); return false; }
+
+        // Ambil baris profil (butuh jaringan). PENTING: kegagalan jaringan/timeout di
+        // sini TIDAK BOLEH otomatis men-signOut pengguna — dulu ini bug yang membuat
+        // sesi yang sebetulnya masih valid ikut dihapus paksa hanya karena satu query
+        // sempat gagal (mis. koneksi lambat saat baru refresh/F5), sehingga pengguna
+        // "keluar sendiri" tiap kali reload. Sekarang: coba dua kali dengan jeda
+        // singkat sebelum menyerah, dan HANYA signOut jika baris profil memang benar
+        // tidak ada / statusnya bukan Aktif (alasan sah untuk logout) — bukan karena
+        // gagal jaringan.
+        async function fetchProfileAttempt() {
+          try {
+            const { data, error } = await SUPA.from('profiles').select('*').eq('id', user.id).maybeSingle();
+            if (error) return { ok: false };
+            return { ok: true, profile: data ? rowToCamel(data) : null };
+          } catch (e) { return { ok: false }; }
+        }
+        let result = await fetchProfileAttempt();
+        if (!result.ok) {
+          await new Promise(res => setTimeout(res, 1200));
+          result = await fetchProfileAttempt();
+        }
+        if (!result.ok) {
+          // Masih gagal setelah dicoba ulang — kemungkinan besar jaringan/DB sedang
+          // bermasalah, bukan berarti akunnya tidak sah. Jangan hapus sesinya; cukup
+          // gagalkan pemulihan sesi kali ini (pengguna akan lihat layar login & bisa
+          // coba refresh lagi begitu koneksi pulih, tanpa perlu login ulang dari nol
+          // karena sesi Supabase-nya masih tersimpan).
+          console.warn('[SIKiNDa] Gagal memuat profil saat pemulihan sesi (jaringan/DB) — sesi TIDAK dihapus, coba refresh lagi.');
+          return false;
+        }
+        const profile = result.profile;
+        if (!profile || profile.status !== 'Aktif') {
+          // Ini alasan yang sah untuk logout: akun memang tidak ada / dinonaktifkan.
+          try { await SUPA.auth.signOut(); } catch (e) { /* abaikan */ }
+          return false;
+        }
         CURRENT_USER = profile;
         return true;
       }
@@ -6641,11 +6702,12 @@
       const restored = await tryRestoreSession();
       if (restored) { showApp(); navigate(); }
       else { showLogin(); }
-      // Jika config Supabase ada tapi koneksi gagal, beri tahu di layar (bukan cuma
-      // console) supaya jelas terlihat saat baru deploy — lihat logSupaFailureHint()
-      // untuk detail kemungkinan penyebab & cara memperbaikinya.
-      if (SUPA_DIAGNOSTIC) {
-        setTimeout(() => toast('⚠️ Mode LOKAL — gagal terhubung ke Supabase (' + SUPA_DIAGNOSTIC + '). Cek Console (F12) untuk detail.', 8000), 800);
+      // Jika Supabase terkonfigurasi tapi query data awal gagal (mis. skema belum
+      // dijalankan di project), beri tahu di layar (bukan cuma console) — tapi jelas
+      // bahwa ini soal SINKRONISASI DATA, bukan soal login/sesi (yang tetap normal
+      // memakai Supabase Auth selama URL/anon key benar).
+      if (SUPA_DIAGNOSTIC && !SUPA_DATA_OK) {
+        setTimeout(() => toast('⚠️ Gagal sinkron data dari Supabase (' + SUPA_DIAGNOSTIC + '). Login tetap memakai Supabase seperti biasa — cek Console (F12) untuk detail, atau jalankan ulang schema_supabase.sql di SQL Editor project Anda.', 8000), 800);
       }
     })();
   </script>
